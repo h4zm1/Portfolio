@@ -11,6 +11,14 @@ jobs:
       name: portfolio
       url: https://hazmimosbah.com
 
+    env:
+      # ID and secret needed for cloudflared to login wtth acess service token
+      TUNNEL_SERVICE_TOKEN_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+      TUNNEL_SERVICE_TOKEN_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+      DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+      DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+      DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -18,8 +26,8 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
-          cache: 'npm'
+          node-version: "20"
+          cache: "npm"
 
       - name: Install dependencies
         run: npm ci
@@ -27,39 +35,46 @@ jobs:
       - name: Build Angular SSR
         run: npm run build
 
-      # copy built files (dist folder) to EC2
-      - name: Copy build to EC2
-        uses: appleboy/scp-action@master
-        with:
-          host: ${{ secrets.EC2_HOST }}
-          username: ubuntu
-          key: ${{ secrets.EC2_KEY }}
-          source: "dist/portfolio/"
-          target: "/home/ubuntu/apps/portfolio"
-          # remove old files before copying new files
-          rm: true
+      - name: set up SSH through cloudflare tunnel
+        run: |
+          curl -fsSL -o cloudflared.deb https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb
+          sudo dpkg -i cloudflared.deb
 
-      # copy package.json for future package changes
-      - name: Copy package.json to EC2
-        uses: appleboy/scp-action@master
-        with:
-          host: ${{ secrets.EC2_HOST }}
-          username: ubuntu
-          key: ${{ secrets.EC2_KEY }}
-          source: "package.json,package-lock.json"
-          target: "/home/ubuntu/apps/portfolio"
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts
+
+          # "deploy-target" nickname the next steps use
+          cat > ~/.ssh/config <<EOF
+          Host deploy-target
+            HostName $DEPLOY_HOST
+            User tryhonesty
+            IdentityFile ~/.ssh/deploy_key
+            IdentitiesOnly yes
+            StrictHostKeyChecking yes
+            ConnectTimeout 30
+            ProxyCommand cloudflared access ssh --hostname %h --id $TUNNEL_SERVICE_TOKEN_ID --secret $TUNNEL_SERVICE_TOKEN_SECRET
+
+          EOF
+
+      # copy built files (dist folder) to EC2
+      - name: Copy build to server
+        run: |
+          APP=/home/tryhonesty/apps/portfolio
+          rsync -az --delete dist/ deploy-target:$APP/dist/
+          rsync -az package.json package-lock.json deploy-target:$APP/
 
       # SSH in and restart the service
-      - name: Restart Portfolio service
-        uses: appleboy/ssh-action@master
-        with:
-          host: ${{ secrets.EC2_HOST }}
-          username: ubuntu
-          key: ${{ secrets.EC2_KEY }}
-          script: |
-            # install prod dependencies
-            cd /home/ubuntu/apps/portfolio
+      - name: Install production deps & restart
+        run: |
+          ssh deploy-target '
+            set -e
+            cd /home/tryhonesty/apps/portfolio
+            # Install only production dependencies
             npm ci --omit=dev
-            
-            # restart systemd
             sudo systemctl restart portfolio
+            sleep 5
+            systemctl is-active portfolio
+          '
